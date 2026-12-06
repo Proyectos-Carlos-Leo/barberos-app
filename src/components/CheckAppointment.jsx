@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { ref, update } from 'firebase/database';
-import { db } from '../firebase';
 import { useApp } from '../context/AppContext';
+import { apiLookupAppointment, apiCancelAppointment } from '../utils/api';
 import { useT } from '../utils/i18n';
 import { IconBuscar, IconSol, IconLuna } from './icons/BrandIcons';
 
@@ -14,7 +13,7 @@ import { formatDate, formatCurrency } from '../utils/helpers';
 export default function CheckAppointment() {
   const navigate = useNavigate();
   const { slug } = useParams();
-  const { appointments, barbers, barbershopConfig, loading } = useApp();
+  const { barbers, barbershopConfig, loading } = useApp();
   const { theme, toggleTheme } = useTheme();
   const t = useT(barbershopConfig?.idioma);
   const idioma = barbershopConfig?.idioma;
@@ -28,7 +27,11 @@ export default function CheckAppointment() {
 
   const normalizePhone = (p) => (p || '').replace(/[\s\-().]/g, '');
 
-  const handleSearch = () => {
+  const [searching, setSearching] = useState(false);
+
+  // La búsqueda se hace en el servidor (teléfono + folio): la app ya no
+  // descarga las citas de los demás clientes.
+  const handleSearch = async () => {
     const cleanFolio = folio.trim().toUpperCase();
     const cleanPhone = phone.trim();
 
@@ -36,15 +39,22 @@ export default function CheckAppointment() {
       alert(t('⚠ El folio debe tener 6 caracteres'));
       return;
     }
+    if (normalizePhone(cleanPhone).length < 7) {
+      alert(t('⚠ Ingresa un teléfono válido'));
+      return;
+    }
 
-    const inputPhone = normalizePhone(cleanPhone);
-    const match = appointments.find(a =>
-      a.folio === cleanFolio &&
-      normalizePhone(a.phone) === inputPhone
-    );
-
-    setSearched(true);
-    setFoundAppt(match || null);
+    setSearching(true);
+    try {
+      const res = await apiLookupAppointment({ slug, folio: cleanFolio, phone: cleanPhone });
+      setFoundAppt(res.appointment || null);
+      setSearched(true);
+    } catch (error) {
+      console.error('Error al buscar la cita:', error);
+      alert(t('Error al buscar la cita. Verifica que tengas conexión.'));
+    } finally {
+      setSearching(false);
+    }
   };
 
   const handleNewSearch = () => {
@@ -59,12 +69,8 @@ export default function CheckAppointment() {
     if (!foundAppt) return;
     setCancelling(true);
     try {
-      // Solo actualizar el status (las reglas validan que folio/teléfono/cliente coincidan)
-      await update(ref(db, `barberias/${slug}/citas/${foundAppt.id}`), {
-        ...foundAppt,
-        status: 'cancelada',
-        cancelledAt: new Date().toISOString()
-      });
+      // El servidor valida folio + teléfono y que la cita aún se pueda cancelar
+      await apiCancelAppointment({ slug, folio: foundAppt.folio, phone: foundAppt.phone });
       setFoundAppt({ ...foundAppt, status: 'cancelada' });
       setShowCancelConfirm(false);
     } catch (error) {
@@ -422,7 +428,7 @@ export default function CheckAppointment() {
             <button
               className="btn-gold"
               onClick={handleSearch}
-              disabled={!folio || !phone}
+              disabled={!folio || !phone || searching}
               style={{ width: "100%" }}
             >
               <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}><IconBuscar size={14} glow={false} color="#0a0a0a" />{stripEmoji(t("🔍 Buscar mi cita"))}</span>
