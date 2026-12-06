@@ -22,15 +22,15 @@ const STEPS = [
 ];
 
 // ==================== AGENDAR DE NUEVO (1 TOQUE) ====================
-const REBOOK_PHONE_KEY = 'barberos_client_phone';
+// Los datos del cliente ya no se leen de Firebase (las citas son privadas):
+// se guardan en SU navegador al agendar y se usan solo ahí.
+const REBOOK_KEY = 'barberos_rebook_profile';
 
-const normPhoneRB = (p) => String(p || "").replace(/\D/g, "").slice(-10);
-
-const savePhoneForRebook = (phone) => {
-  try { localStorage.setItem(REBOOK_PHONE_KEY, phone); } catch (e) { /* modo privado */ }
+const saveRebookProfile = (slug, profile) => {
+  try { localStorage.setItem(`${REBOOK_KEY}:${slug}`, JSON.stringify(profile)); } catch (e) { /* modo privado */ }
 };
-const getSavedPhone = () => {
-  try { return localStorage.getItem(REBOOK_PHONE_KEY) || ""; } catch (e) { return ""; }
+const getRebookProfile = (slug) => {
+  try { return JSON.parse(localStorage.getItem(`${REBOOK_KEY}:${slug}`) || 'null'); } catch (e) { return null; }
 };
 
 // Encuentra el primer horario libre para un barbero en los próximos 14 días
@@ -120,44 +120,28 @@ export default function ClientView() {
 
   // ---- Cliente recurrente: "agendar de nuevo en 1 toque" ----
   const [rebookDismissed, setRebookDismissed] = useState(false);
-  const savedPhone = getSavedPhone();
+  const [rebookProfile] = useState(() => getRebookProfile(slug));
 
   const rebook = useMemo(() => {
-    if (!savedPhone || rebookDismissed) return null;
-    const key = normPhoneRB(savedPhone);
-    const mine = appointments.filter(a => normPhoneRB(a.phone) === key && a.status !== 'cancelada');
-    if (mine.length === 0) return null;
+    if (!rebookProfile || rebookDismissed) return null;
 
-    // Identidad: la cita más reciente que creó
-    const latest = [...mine].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0];
-
-    // Favoritos por frecuencia (preferir completadas)
-    const pool = mine.filter(a => a.status === 'completada');
-    const source = pool.length > 0 ? pool : mine;
-    const freq = (arr) => {
-      const f = {};
-      arr.forEach(v => { if (v != null) f[v] = (f[v] || 0) + 1; });
-      return Object.entries(f).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
-    };
-    const favServiceId = freq(source.map(a => String(a.service?.id ?? "")));
-    const favBarberId = freq(source.map(a => String(a.barberId)));
-
-    const service = SERVICES.find(s => String(s.id) === favServiceId)
-      || SERVICES.find(s => s.name === source[0]?.service?.name);
-    const barber = barbers.filter(b => b.active).find(b => String(b.id) === favBarberId);
+    // Último servicio y barbero que este cliente reservó en este navegador
+    const service = SERVICES.find(s => String(s.id) === String(rebookProfile.serviceId))
+      || SERVICES.find(s => s.name === rebookProfile.serviceName);
+    const barber = barbers.filter(b => b.active).find(b => String(b.id) === String(rebookProfile.barberId));
     if (!service || !barber) return null;
 
     const slot = findNextAvailableSlot(barbershopConfig, appointments, blocks, barber.id);
     if (!slot) return null;
 
     return {
-      name: latest.client || "",
-      firstName: (latest.client || "").trim().split(/\s+/)[0] || "",
-      phone: latest.phone || savedPhone,
-      email: latest.client_email || "",
+      name: rebookProfile.name || "",
+      firstName: (rebookProfile.name || "").trim().split(/\s+/)[0] || "",
+      phone: rebookProfile.phone || "",
+      email: rebookProfile.email || "",
       service, barber, slot,
     };
-  }, [savedPhone, rebookDismissed, appointments, barbers, blocks, barbershopConfig, SERVICES]);
+  }, [rebookProfile, rebookDismissed, appointments, barbers, blocks, barbershopConfig, SERVICES]);
 
   const handleRebookOneTap = () => {
     if (!rebook) return;
@@ -305,7 +289,11 @@ export default function ClientView() {
       totalProductos: carrito.length > 0 ? totalProductos : null,
     });
     if (newAppt) {
-      savePhoneForRebook(cleanPhone); // recordarlo para "agendar de nuevo en 1 toque"
+      // Recordarlo solo en este navegador para "agendar de nuevo en 1 toque"
+      saveRebookProfile(slug, {
+        name: cleanName, phone: cleanPhone, email: form.email.trim().toLowerCase(),
+        barberId: form.barberId, serviceId: selectedService?.id ?? null, serviceName: selectedService?.name || '',
+      });
       setCompletedAppointment({ ...newAppt, barber: selectedBarber });
       setDone(true);
     }

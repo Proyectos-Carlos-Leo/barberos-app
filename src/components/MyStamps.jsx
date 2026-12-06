@@ -1,8 +1,7 @@
 import { useState, useMemo, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { ref, onValue, push } from 'firebase/database';
-import { db } from '../firebase';
 import { useApp } from '../context/AppContext';
+import { apiGetLoyalty, apiRequestRedemption, apiErrorCode } from '../utils/api';
 import { useT } from '../utils/i18n';
 import { getPlan } from '../utils/plans';
 import { IconNavaja, IconBuscar, IconBloquear, IconSol, IconLuna } from './icons/BrandIcons';
@@ -15,14 +14,13 @@ import { formatCurrency } from '../utils/helpers';
 export default function MyStamps() {
   const navigate = useNavigate();
   const { slug } = useParams();
-  const { appointments, loading, barbershopConfig } = useApp();
+  const { loading, barbershopConfig } = useApp();
   const { theme, toggleTheme } = useTheme();
   const t = useT(barbershopConfig?.idioma);
 
   const [phone, setPhone] = useState('');
   const [searched, setSearched] = useState(false);
   const [result, setResult] = useState(null);
-  const [redemptions, setRedemptions] = useState([]);
   const [requesting, setRequesting] = useState(false);
   const [requestSent, setRequestSent] = useState(false);
 
@@ -34,59 +32,28 @@ export default function MyStamps() {
 
   const normalizePhone = (p) => (p || '').replace(/[\s\-().]/g, '');
 
-  // Cargar canjes desde Firebase
-  useEffect(() => {
-    if (!slug) return;
-    const unsub = onValue(ref(db, `barberias/${slug}/canjes`), (snap) => {
-      const data = snap.val();
-      setRedemptions(data ? Object.entries(data).map(([id, v]) => ({ ...v, id })) : []);
-    });
-    return () => unsub();
-  }, [slug]);
+  // Los sellos se calculan en el servidor (functions/public-api.js): la app ya
+  // no descarga las citas ni los canjes de los demás clientes.
+  const [searching, setSearching] = useState(false);
 
-  const handleSearch = () => {
+  const handleSearch = async () => {
     const cleanPhone = phone.trim();
     if (cleanPhone.length < 8) {
       alert(t('⚠ Ingresa un teléfono válido'));
       return;
     }
 
-    const inputPhone = normalizePhone(cleanPhone);
-
-    // Citas completadas
-    const completedAppts = appointments.filter(a => {
-      const status = (a.status || '').toString().trim().toLowerCase();
-      return status === 'completada' && normalizePhone(a.phone) === inputPhone;
-    });
-
-    // Canjes aprobados (restan sellos)
-    const approvedRedemptions = redemptions.filter(r =>
-      r.status === 'aprobado' && normalizePhone(r.phone) === inputPhone
-    );
-
-    // Canjes pendientes (informativo)
-    const pendingRedemptions = redemptions.filter(r =>
-      r.status === 'pendiente' && normalizePhone(r.phone) === inputPhone
-    );
-
-    const totalCompleted = completedAppts.length;
-    const totalRedeemed = approvedRedemptions.reduce((s, r) => s + (r.stamps_used || REQUIRED_STAMPS), 0);
-    const currentStamps = Math.max(0, totalCompleted - totalRedeemed);
-
-    if (totalCompleted === 0) {
-      setResult({ stamps: 0, client: null, totalSpent: 0, phone: cleanPhone, hasPending: false, redeemedCount: 0 });
-    } else {
-      const sorted = [...completedAppts].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      setResult({
-        stamps: currentStamps,
-        client: sorted[0].client,
-        totalSpent: completedAppts.reduce((s, a) => s + (a.service?.price || 0), 0),
-        phone: sorted[0].phone,
-        hasPending: pendingRedemptions.length > 0,
-        redeemedCount: approvedRedemptions.length
-      });
+    setSearching(true);
+    try {
+      const res = await apiGetLoyalty({ slug, phone: cleanPhone });
+      setResult({ ...res, phone: cleanPhone });
+      setSearched(true);
+    } catch (err) {
+      console.error(err);
+      alert(t('Error al consultar tus sellos. Verifica que tengas conexión.'));
+    } finally {
+      setSearching(false);
     }
-    setSearched(true);
   };
 
   const handleNewSearch = () => {
@@ -99,43 +66,23 @@ export default function MyStamps() {
   const handleRequestRedemption = async () => {
     if (!result || result.stamps < REQUIRED_STAMPS) return;
 
-    // 🔐 Anti-spam: máximo 1 canje pendiente por teléfono
-    const cleanPhone = normalizePhone(result.phone);
-    const existingPending = redemptions.filter(r =>
-      r.status === 'pendiente' && normalizePhone(r.phone) === cleanPhone
-    );
-    if (existingPending.length > 0) {
-      alert(t('⚠ Ya tienes un canje pendiente. Espera a que el administrador lo revise.'));
-      return;
-    }
-
-    // 🔐 Anti-spam: máximo 3 canjes pedidos en las últimas 24 hrs
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const recentRequests = redemptions.filter(r =>
-      normalizePhone(r.phone) === cleanPhone &&
-      r.createdAt && r.createdAt > oneDayAgo
-    );
-    if (recentRequests.length >= 3) {
-      alert(t('⚠ Demasiadas solicitudes. Intenta de nuevo mañana.'));
-      return;
-    }
-
     if (!confirm(`${barbershopConfig?.idioma === 'en' ? 'Request redemption of' : '¿Solicitar el canje de'} "${REWARD_NAME}"?\n\n${t('El administrador deberá aprobarlo antes de aplicarse.')}`)) return;
     setRequesting(true);
     try {
-      await push(ref(db, `barberias/${slug}/canjes`), {
-        client: result.client.slice(0, 60),
-        phone: result.phone.slice(0, 15),
-        reward_requested: REWARD_NAME.slice(0, 100),
-        status: 'pendiente',
-        stamps_at_request: result.stamps,
-        createdAt: new Date().toISOString()
-      });
+      // El servidor valida sellos, canje pendiente y límite de solicitudes por día
+      await apiRequestRedemption({ slug, phone: result.phone });
       setRequestSent(true);
       setResult({ ...result, hasPending: true });
     } catch (err) {
       console.error(err);
-      alert(t('Error al solicitar el canje. Verifica que tengas conexión.'));
+      const code = apiErrorCode(err);
+      if (code === 'CANJE_PENDIENTE') {
+        alert(t('⚠ Ya tienes un canje pendiente. Espera a que el administrador lo revise.'));
+      } else if (code === 'DEMASIADAS_SOLICITUDES') {
+        alert(t('⚠ Demasiadas solicitudes. Intenta de nuevo mañana.'));
+      } else {
+        alert(t('Error al solicitar el canje. Verifica que tengas conexión.'));
+      }
     } finally {
       setRequesting(false);
     }
@@ -409,7 +356,7 @@ export default function MyStamps() {
               </p>
             </div>
 
-            <button className="btn-gold" onClick={handleSearch} disabled={!phone} style={{ width: "100%" }}>
+            <button className="btn-gold" onClick={handleSearch} disabled={!phone || searching} style={{ width: "100%" }}>
               <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}><IconBuscar size={14} glow={false} color="#0a0a0a" />{stripEmoji(t("🔍 Ver mis sellos"))}</span>
             </button>
           </div>

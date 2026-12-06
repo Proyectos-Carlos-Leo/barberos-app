@@ -1,7 +1,23 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { ref, onValue, push, update, remove, set } from 'firebase/database';
-import { db } from '../firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+import { db, auth } from '../firebase';
 import { useT } from '../utils/i18n';
+import { apiGetAvailability, apiCreateAppointment, apiErrorCode } from '../utils/api';
+
+// Mensajes para los códigos de error de la API pública (functions/public-api.js)
+const BOOKING_ERRORS = {
+  AGENDA_LLENA: '⚠ La agenda de este mes está llena. Contacta directamente a la barbería para agendar.',
+  LIMITE_TELEFONO_DIA: '⚠ Ya tienes 2 citas para esta fecha con este número. Si necesitas más, contacta directamente a la barbería.',
+  DEMASIADAS_CITAS: '⚠ Demasiadas citas en poco tiempo. Espera unos minutos.',
+  HORARIO_OCUPADO: '⚠ Ese horario se acaba de ocupar. Por favor elige otro.',
+  HORARIO_BLOQUEADO: '⚠ Ese horario no está disponible. Por favor elige otro.',
+  DIA_CERRADO: '⚠ Ese día la barbería no atiende. Por favor elige otro.',
+  FUERA_DE_HORARIO: '⚠ Ese horario está fuera del horario de atención.',
+  FECHA_PASADA: '⚠ No puedes agendar citas en fechas pasadas',
+  TELEFONO_INVALIDO: '⚠ Número de teléfono inválido',
+  NOMBRE_INVALIDO: '⚠ Nombre inválido',
+};
 
 const AppContext = createContext(null);
 
@@ -101,16 +117,52 @@ export function AppProvider({ children, slug }) {
   }, [barbershopConfig?.theme_color]);
 
   // ========== CITAS ==========
+  // Las reglas de Firebase solo dejan leer /citas al admin de la barbería (o
+  // fundadores). Cualquier otra persona (clientes) recibe, vía Cloud Function,
+  // una lista ANÓNIMA con solo barbero/fecha/hora/estado para pintar horarios
+  // ocupados. Nunca nombres, teléfonos ni correos.
+  const [authUser, setAuthUser] = useState(undefined); // undefined = aún no se sabe
+  useEffect(() => onAuthStateChanged(auth, (u) => setAuthUser(u && u.email ? u : null)), []);
+  const [citasDenied, setCitasDenied] = useState(false); // staff de OTRA barbería: sin permiso
+  useEffect(() => { setCitasDenied(false); }, [basePath, authUser]);
+
+  const refreshAvailability = useCallback(async () => {
+    if (!slug) return;
+    try {
+      const res = await apiGetAvailability({ slug });
+      setAppointments(res.appointments || []);
+    } catch (e) {
+      console.error('Error al cargar disponibilidad:', e);
+    } finally {
+      setCitasReady(true);
+    }
+  }, [slug]);
+
   useEffect(() => {
-    if (!basePath || notFound) return;
+    if (!basePath || notFound || authUser === undefined) return;
     setCitasReady(false); // nueva barbería/slug: esperar de nuevo la 1a carga real
-    const unsub = onValue(ref(db, `${basePath}/citas`), (snapshot) => {
-      const data = snapshot.val();
-      setAppointments(data ? Object.entries(data).map(([id, val]) => ({ ...val, id })) : []);
-      setCitasReady(true); // ya llegó el snapshot real (aunque esté vacío)
-    });
-    return () => unsub();
-  }, [basePath, notFound]);
+
+    if (authUser && !citasDenied) {
+      // Admin/fundador: lectura completa en tiempo real
+      const unsub = onValue(
+        ref(db, `${basePath}/citas`),
+        (snapshot) => {
+          const data = snapshot.val();
+          setAppointments(data ? Object.entries(data).map(([id, val]) => ({ ...val, id })) : []);
+          setCitasReady(true); // ya llegó el snapshot real (aunque esté vacío)
+        },
+        () => setCitasDenied(true) // permission_denied → caer a la vista pública
+      );
+      return () => unsub();
+    }
+
+    // Vista pública: disponibilidad anónima, se refresca cada minuto y al volver a la pestaña
+    refreshAvailability();
+    const timer = setInterval(refreshAvailability, 60000);
+    const onVisible = () => { if (document.visibilityState === 'visible') refreshAvailability(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [basePath, notFound, authUser, citasDenied, refreshAvailability]);
 
   // ========== BLOQUEOS ==========
   useEffect(() => {
@@ -168,21 +220,20 @@ export function AppProvider({ children, slug }) {
   const addAppointment = useCallback(async (appointment) => {
     if (!basePath) return;
     try {
-      const nuevaRef = push(ref(db, `${basePath}/citas`));
-      // Generar folio único de 6 caracteres alfanuméricos (sin caracteres confusos)
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let folio = '';
-      for (let i = 0; i < 6; i++) {
-        folio += chars.charAt(Math.floor(Math.random() * chars.length));
-      }
-      await set(nuevaRef, { ...appointment, folio, status: 'pendiente', createdAt: new Date().toISOString() });
-      addNotification({ type: 'success', message: t('Cita agendada para {client}', { client: appointment.client }) });
-      return { ...appointment, id: nuevaRef.key, folio, status: 'pendiente' };
+      // La cita se valida y se guarda en el servidor (functions/public-api.js):
+      // folio, precios, horario libre, límites del plan y anti-spam.
+      const res = await apiCreateAppointment({ slug, ...appointment });
+      const created = res.appointment;
+      addNotification({ type: 'success', message: t('Cita agendada para {client}', { client: created.client }) });
+      refreshAvailability();
+      return created;
     } catch (error) {
       console.error('Error al agendar:', error);
-      addNotification({ type: 'error', message: t('Error al agendar la cita') });
+      const code = apiErrorCode(error);
+      if (code === 'HORARIO_OCUPADO') refreshAvailability();
+      addNotification({ type: 'error', message: BOOKING_ERRORS[code] ? t(BOOKING_ERRORS[code]) : t('Error al agendar la cita') });
     }
-  }, [basePath, addNotification, t]);
+  }, [basePath, slug, addNotification, refreshAvailability, t]);
 
   const updateAppointmentStatus = useCallback(async (id, status) => {
     if (!basePath) return;
@@ -233,7 +284,7 @@ export function AppProvider({ children, slug }) {
     slug, basePath, barbershopConfig, suspended,
     appointments, barbers, blocks, services, productos,
     notifications, loading, citasReady, notFound,
-    addAppointment, updateAppointmentStatus, deleteAppointment,
+    addAppointment, updateAppointmentStatus, deleteAppointment, refreshAvailability,
     addBarber, toggleBarber, deleteBarber,
     addNotification, removeNotification,
   };

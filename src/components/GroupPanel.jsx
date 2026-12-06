@@ -3,6 +3,7 @@ import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebas
 import { ref, onValue } from 'firebase/database';
 import { auth, db } from '../firebase';
 import { IconConfiguracion, IconGrupo } from './icons/BrandIcons';
+import { apiGetGroupSummary } from '../utils/api';
 
 // El ID del grupo es el email del dueño saneado (mismo formato que usa /founders al crearlo)
 export const emailToGroupId = (email) =>
@@ -153,13 +154,36 @@ function GroupDashboard({ user, onLogout }) {
     return () => unsub();
   }, [user.email]);
 
-  // Suscribirse a config/citas/barberos de cada sucursal (nodos de lectura pública)
+  // Métricas de citas por sucursal: las calcula el servidor (functions/public-api.js,
+  // getGroupSummary) porque las citas ya no son de lectura pública. Se refrescan cada minuto.
+  useEffect(() => {
+    if (!grupo?.slugs) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await apiGetGroupSummary();
+        if (cancelled) return;
+        setBranchData(prev => {
+          const next = { ...prev };
+          Object.entries(res.branches || {}).forEach(([slug, metrics]) => {
+            next[slug] = { ...(next[slug] || {}), metrics };
+          });
+          return next;
+        });
+      } catch (e) { console.error('Error al cargar métricas del grupo:', e); }
+    };
+    load();
+    const timer = setInterval(load, 60000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [grupo]);
+
+  // Suscribirse a config/barberos de cada sucursal (nodos de lectura pública)
   useEffect(() => {
     if (!grupo?.slugs) return;
     const slugs = Object.keys(grupo.slugs).filter(s => grupo.slugs[s]);
     const unsubs = [];
     slugs.forEach(slug => {
-      ['config', 'citas', 'barberos'].forEach(node => {
+      ['config', 'barberos'].forEach(node => {
         unsubs.push(onValue(ref(db, `barberias/${slug}/${node}`), (snap) => {
           setBranchData(prev => ({
             ...prev,
@@ -180,19 +204,17 @@ function GroupDashboard({ user, onLogout }) {
     const list = slugs.map(slug => {
       const d = branchData[slug] || {};
       const cfg = d.config || {};
-      const citas = d.citas ? Object.values(d.citas) : [];
-      const completadas = citas.filter(c => c.status === 'completada');
-      const ingresoDe = (c) => (c.service?.price || 0) + (c.totalProductos || 0);
+      const m = d.metrics || {};
 
       return {
         slug,
         nombre: cfg.nombre || slug,
         activa: cfg.activa !== false,
-        citasHoy: citas.filter(c => c.date === hoy && c.status !== 'cancelada').length,
-        pendientes: citas.filter(c => c.status === 'pendiente').length,
-        citasTotal: citas.length,
-        ingresosMes: completadas.filter(c => (c.date || '').startsWith(mes)).reduce((s, c) => s + ingresoDe(c), 0),
-        ingresosTotal: completadas.reduce((s, c) => s + ingresoDe(c), 0),
+        citasHoy: m.citasHoy || 0,
+        pendientes: m.pendientes || 0,
+        citasTotal: m.citasTotal || 0,
+        ingresosMes: m.ingresosMes || 0,
+        ingresosTotal: m.ingresosTotal || 0,
         barberosActivos: d.barberos ? Object.values(d.barberos).filter(b => b.active).length : 0,
         loaded: d.config !== undefined,
       };

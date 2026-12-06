@@ -5,6 +5,10 @@ const nodemailer = require("nodemailer");
 
 admin.initializeApp();
 
+// API pública para clientes (disponibilidad, crear/cancelar cita, sellos…)
+// Ver functions/public-api.js
+Object.assign(exports, require("./public-api"));
+
 const GMAIL_USER = defineSecret("GMAIL_USER");
 const GMAIL_PASSWORD = defineSecret("GMAIL_PASSWORD");
 
